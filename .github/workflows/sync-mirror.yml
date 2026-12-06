@@ -1,0 +1,163 @@
+# SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
+# SPDX-License-Identifier: BSD-2-Clause OR ISC
+
+name: Sync Void Linux Mirror
+
+on:
+  schedule:
+    - cron: "25 * * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional ShakeWM release tag (e.g. v0.5.0); defaults to latest"
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: pages-void
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve Latest Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.rel.outputs.tag }}
+      version: ${{ steps.rel.outputs.version }}
+      sha256: ${{ steps.rel.outputs.sha256 }}
+    steps:
+      - name: Resolve release tag and source SHA-256
+        id: rel
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$(gh release view --repo Leitwolf11/ShakeWM --json tagName --jq '.tagName')"
+          fi
+          VERSION="${TAG#v}"
+          curl -fsSL "https://github.com/Leitwolf11/ShakeWM/archive/refs/tags/${TAG}.tar.gz" -o src.tar.gz
+          SHA256="$(sha256sum src.tar.gz | awk '{print $1}')"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "sha256=${SHA256}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Void Package (${{ matrix.arch }})
+    needs: [resolve]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ["x86_64", "aarch64"]
+    steps:
+      - name: Build XBPS package with xbps-src
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SHA256: ${{ needs.resolve.outputs.sha256 }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p tmpl out
+          curl -fsSL "https://raw.githubusercontent.com/Leitwolf11/ShakeWM/${TAG}/packaging/void/template" -o tmpl/template.in
+          sed -E \
+            -e "s/^version=.*/version=${VERSION}/" \
+            -e "s/^checksum=.*/checksum=${SHA256}/" \
+            tmpl/template.in > tmpl/template
+          docker run --rm --privileged \
+            -e ARCH \
+            -v "$PWD/tmpl:/tmpl:ro" \
+            -v "$PWD/out:/out" \
+            ghcr.io/void-linux/void-glibc:latest \
+            bash -euo pipefail -c '
+              xbps-install -Suy xbps
+              xbps-install -y git bash xtools curl
+              git clone --depth=1 https://github.com/void-linux/void-packages.git /void-packages
+              mkdir -p /void-packages/srcpkgs/shakewm
+              cp /tmpl/template /void-packages/srcpkgs/shakewm/template
+              cd /void-packages
+              ./xbps-src binary-bootstrap
+              if [ "$ARCH" = "x86_64" ]; then
+                ./xbps-src pkg shakewm
+              else
+                ./xbps-src -a "$ARCH" pkg shakewm
+              fi
+              cp hostdir/binpkgs/shakewm-*.xbps /out/
+            '
+
+      - name: Upload built XBPS package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: void-pkg-${{ matrix.arch }}
+          path: out/*.xbps
+
+  publish:
+    name: Sign & Publish GitHub Pages
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write # Deploy signed XBPS repo to GitHub Pages
+      id-token: write # GitHub Pages OIDC attestation
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout mirror metadata
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download XBPS packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: void-pkg-*
+          path: site
+          merge-multiple: true
+
+      - name: Index and sign XBPS repository
+        env:
+          VOID_PRIV: ${{ secrets.VOID_XBPS_PRIVATE_KEY }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          cp shakewm-void.pub.pem site/shakewm-void.pub.pem
+          printf '<!doctype html><title>ShakeMirror-VoidLinux</title><h1>ShakeMirror-VoidLinux (%s)</h1><p>Add <code>repository=https://leitwolf11.github.io/ShakeMirror-VoidLinux</code> to <code>/etc/xbps.d/99-shakewm.conf</code>.</p>\n' "$TAG" > site/index.html
+          docker run --rm \
+            -e VOID_PRIV \
+            -v "$PWD/site:/site" \
+            ghcr.io/void-linux/void-glibc:latest \
+            bash -euo pipefail -c '
+              printf "%s" "$VOID_PRIV" > /tmp/void.pem
+              chmod 600 /tmp/void.pem
+              cd /site
+              for arch in x86_64 aarch64; do
+                if ls shakewm-*."$arch".xbps >/dev/null 2>&1; then
+                  XBPS_TARGET_ARCH="$arch" xbps-rindex -a shakewm-*."$arch".xbps
+                  XBPS_TARGET_ARCH="$arch" xbps-rindex --sign --signedby "ShakeWM Contributors" --privkey /tmp/void.pem .
+                  XBPS_TARGET_ARCH="$arch" xbps-rindex --sign-pkg --privkey /tmp/void.pem shakewm-*."$arch".xbps
+                fi
+              done
+              rm -f /tmp/void.pem
+            '
+
+      - name: Configure Pages
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
