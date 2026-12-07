@@ -4,20 +4,15 @@
 name: Sync Void Linux Mirror
 
 on:
-  schedule:
-    - cron: "25 * * * *"
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Optional ShakeWM release tag (e.g. v0.5.0); defaults to latest"
-        required: false
-        type: string
+  schedule:
+    - cron: "0 */6 * * *"
 
 permissions: {}
 
 concurrency:
-  group: pages-void
-  cancel-in-progress: false
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
 
 jobs:
   resolve:
@@ -26,70 +21,69 @@ jobs:
     permissions:
       contents: read
     outputs:
-      tag: ${{ steps.rel.outputs.tag }}
-      version: ${{ steps.rel.outputs.version }}
-      sha256: ${{ steps.rel.outputs.sha256 }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
-      - name: Resolve release tag and source SHA-256
-        id: rel
+      - name: Fetch latest ShakeWM release tag
+        id: meta
         env:
-          INPUT_TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -n "$INPUT_TAG" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="$(gh release view --repo Leitwolf11/ShakeWM --json tagName --jq '.tagName')"
+          TAG="$(gh release list -R Leitwolf11/ShakeWM --limit 1 --json tagName --jq '.[0].tagName')"
+          if [ -z "$TAG" ]; then
+            echo "::error::No release found in Leitwolf11/ShakeWM"
+            exit 1
           fi
           VERSION="${TAG#v}"
-          curl -fsSL "https://github.com/Leitwolf11/ShakeWM/archive/refs/tags/${TAG}.tar.gz" -o src.tar.gz
-          SHA256="$(sha256sum src.tar.gz | awk '{print $1}')"
-          {
-            echo "tag=${TAG}"
-            echo "version=${VERSION}"
-            echo "sha256=${SHA256}"
-          } >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build Void Package (${{ matrix.arch }})
-    needs: [resolve]
-    runs-on: ubuntu-latest
+    needs: resolve
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        arch: ["x86_64", "aarch64"]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     steps:
-      - name: Build XBPS package with xbps-src
+      - name: Build XBPS package natively in Void Linux container
         env:
           TAG: ${{ needs.resolve.outputs.tag }}
           VERSION: ${{ needs.resolve.outputs.version }}
-          SHA256: ${{ needs.resolve.outputs.sha256 }}
           ARCH: ${{ matrix.arch }}
         run: |
-          mkdir -p tmpl out
-          curl -fsSL "https://raw.githubusercontent.com/Leitwolf11/ShakeWM/${TAG}/packaging/void/template" -o tmpl/template.in
-          sed -E \
-            -e "s/^version=.*/version=${VERSION}/" \
-            -e "s/^checksum=.*/checksum=${SHA256}/" \
-            tmpl/template.in > tmpl/template
-          docker run --rm --privileged \
-            -e ARCH \
-            -v "$PWD/tmpl:/tmpl:ro" \
+          mkdir -p out
+          docker run --rm \
+            -e TAG -e VERSION -e ARCH \
             -v "$PWD/out:/out" \
             ghcr.io/void-linux/void-glibc:latest \
             sh -eu -c '
               xbps-install -Suy xbps
-              xbps-install -y git bash xtools curl shadow util-linux proot
-              useradd -m builder
-              git clone --depth=1 https://github.com/void-linux/void-packages.git /home/builder/void-packages
-              printf "XBPS_CHROOT_CMD=proot\n" >> /home/builder/void-packages/etc/conf
-              mkdir -p /home/builder/void-packages/srcpkgs/shakewm
-              cp /tmpl/template /home/builder/void-packages/srcpkgs/shakewm/template
-              chown -R builder:builder /home/builder/void-packages
-              su - builder -c "cd /home/builder/void-packages && ./xbps-src binary-bootstrap && if [ \"$ARCH\" = \"x86_64\" ]; then ./xbps-src pkg shakewm; else ./xbps-src -a \"$ARCH\" pkg shakewm; fi"
-              cp /home/builder/void-packages/hostdir/binpkgs/shakewm-*.xbps /out/
+              xbps-install -y base-devel rust cargo pkg-config libxcb-devel libxkbcommon-devel curl tar
+              mkdir -p /build/src /build/pkg/usr/bin /build/pkg/usr/share/licenses/shakewm
+              curl -fsSL "https://github.com/Leitwolf11/ShakeWM/archive/refs/tags/${TAG}.tar.gz" | tar -xz --strip-components=1 -C /build/src
+              cd /build/src
+              cargo build --release --locked --bin shakewm --bin shakectl
+              install -m755 target/release/shakewm /build/pkg/usr/bin/shakewm
+              install -m755 target/release/shakectl /build/pkg/usr/bin/shakectl
+              install -m644 LICENSES/BSD-2-Clause.txt /build/pkg/usr/share/licenses/shakewm/BSD-2-Clause.txt
+              install -m644 LICENSES/ISC.txt /build/pkg/usr/share/licenses/shakewm/ISC.txt
+              cd /out
+              xbps-create \
+                -A "$ARCH" \
+                -n "shakewm-${VERSION}_1" \
+                -s "ShakeWM tiling and reparenting X11 window manager" \
+                -l "BSD-2-Clause, ISC" \
+                -H "https://github.com/Leitwolf11/ShakeWM" \
+                -D "libxcb>=0 libxkbcommon>=0 libxkbcommon-x11>=0" \
+                /build/pkg
             '
 
       - name: Upload built XBPS package
@@ -136,13 +130,10 @@ jobs:
             sh -eu -c '
               printf "%s" "$VOID_PRIV" > /tmp/void.pem
               chmod 600 /tmp/void.pem
-              cd /site
               for arch in x86_64 aarch64; do
-                if ls shakewm-*."$arch".xbps >/dev/null 2>&1; then
-                  XBPS_TARGET_ARCH="$arch" xbps-rindex -a shakewm-*."$arch".xbps
-                  XBPS_TARGET_ARCH="$arch" xbps-rindex --sign --signedby "ShakeWM Contributors" --privkey /tmp/void.pem .
-                  XBPS_TARGET_ARCH="$arch" xbps-rindex --sign-pkg --privkey /tmp/void.pem shakewm-*."$arch".xbps
-                fi
+                XBPS_ARCH="$arch" xbps-rindex -a /site/shakewm-*."$arch".xbps
+                XBPS_ARCH="$arch" xbps-rindex --sign --signedby "ShakeWM Contributors" --privkey /tmp/void.pem /site
+                XBPS_ARCH="$arch" xbps-rindex --sign-pkg --privkey /tmp/void.pem /site/shakewm-*."$arch".xbps
               done
               rm -f /tmp/void.pem
             '
