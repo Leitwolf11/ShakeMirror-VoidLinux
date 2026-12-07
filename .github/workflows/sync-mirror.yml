@@ -82,17 +82,13 @@ jobs:
             sh -eu -c '
               xbps-install -Suy xbps
               xbps-install -y git bash xtools curl
-              git clone --depth=1 https://github.com/void-linux/void-packages.git /void-packages
-              mkdir -p /void-packages/srcpkgs/shakewm
-              cp /tmpl/template /void-packages/srcpkgs/shakewm/template
-              cd /void-packages
-              ./xbps-src binary-bootstrap
-              if [ "$ARCH" = "x86_64" ]; then
-                ./xbps-src pkg shakewm
-              else
-                ./xbps-src -a "$ARCH" pkg shakewm
-              fi
-              cp hostdir/binpkgs/shakewm-*.xbps /out/
+              useradd -m builder
+              git clone --depth=1 https://github.com/void-linux/void-packages.git /home/builder/void-packages
+              mkdir -p /home/builder/void-packages/srcpkgs/shakewm
+              cp /tmpl/template /home/builder/void-packages/srcpkgs/shakewm/template
+              chown -R builder:builder /home/builder/void-packages
+              su - builder -c "cd /home/builder/void-packages && ./xbps-src binary-bootstrap && if [ \"$ARCH\" = \"x86_64\" ]; then ./xbps-src pkg shakewm; else ./xbps-src -a \"$ARCH\" pkg shakewm; fi"
+              cp /home/builder/void-packages/hostdir/binpkgs/shakewm-*.xbps /out/
             '
 
       - name: Upload built XBPS package
