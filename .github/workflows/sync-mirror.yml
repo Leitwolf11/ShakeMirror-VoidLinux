@@ -79,7 +79,7 @@ jobs:
             -v "$PWD/tmpl:/tmpl:ro" \
             -v "$PWD/out:/out" \
             ghcr.io/void-linux/void-glibc:latest \
-            bash -euo pipefail -c '
+            sh -eu -c '
               xbps-install -Suy xbps
               xbps-install -y git bash xtools curl
               git clone --depth=1 https://github.com/void-linux/void-packages.git /void-packages
@@ -136,7 +136,7 @@ jobs:
             -e VOID_PRIV \
             -v "$PWD/site:/site" \
             ghcr.io/void-linux/void-glibc:latest \
-            bash -euo pipefail -c '
+            sh -eu -c '
               printf "%s" "$VOID_PRIV" > /tmp/void.pem
               chmod 600 /tmp/void.pem
               cd /site
